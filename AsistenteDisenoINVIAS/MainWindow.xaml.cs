@@ -2640,6 +2640,40 @@ namespace AsistenteDisenoINVIAS
             }
         }
 
+        // "Value does not fall within the expected range" es el mensaje genérico que Civil3D
+        // da tanto si Profile.ElevationAt(station) recibe una estación fuera de lo que la
+        // superficie/perfil realmente cubre (borde del TIN, o alineamiento más largo que la
+        // superficie) como si el valor resultante es NaN/Infinito. Envolverlo aquí, con la
+        // estación y el contexto exactos en el mensaje, evita que ese error genérico oculte
+        // CUÁL estación concreta falló la próxima vez que esto ocurra.
+        private double ObtenerElevacionConDiagnostico(Profile perfil, double station, string contexto)
+        {
+            double z;
+            try { z = perfil.ElevationAt(station); }
+            catch (System.Exception ex)
+            {
+                throw new System.Exception($"No se pudo leer la elevación del perfil de terreno natural en la estación {FormatearAbscisa(station)} ({contexto}). Esto suele pasar cuando la superficie de terreno no cubre todo el alineamiento (revise que el TIN se extienda más allá del inicio/fin del eje). Detalle real: {ObtenerMensajeReal(ex)}");
+            }
+            if (double.IsNaN(z) || double.IsInfinity(z))
+                throw new System.Exception($"La elevación del perfil de terreno natural en la estación {FormatearAbscisa(station)} ({contexto}) no es un número válido ({z}). Revise que la superficie de terreno cubra esa zona del eje.");
+            return z;
+        }
+
+        // Envuelve AddPVI/AddPVISymParabola con un mensaje que dice exactamente qué estación,
+        // elevación y longitud se intentaron insertar — el error nativo de Civil3D ("Value does
+        // not fall within the expected range") no lo dice, y sin eso no se puede saber si el
+        // problema fue una elevación NaN, una longitud negativa o una estación duplicada.
+        private void AgregarPviConDiagnostico(Profile rasante, double station, double elevation, string contexto)
+        {
+            if (double.IsNaN(elevation) || double.IsInfinity(elevation))
+                throw new System.Exception($"PVI en estación {FormatearAbscisa(station)} ({contexto}) tiene una elevación no válida ({elevation}); no se intentó insertar en Civil3D.");
+            try { rasante.PVIs.AddPVI(station, elevation); }
+            catch (System.Exception ex)
+            {
+                throw new System.Exception($"Civil3D rechazó el PVI en estación {FormatearAbscisa(station)}, elevación {elevation:F3} ({contexto}). Detalle real: {ObtenerMensajeReal(ex)}");
+            }
+        }
+
         private void BtnProcesarPerfil_Click(object sender, RoutedEventArgs e)
         {
             Document? doc = Autodesk.AutoCAD.ApplicationServices.Application.DocumentManager.MdiActiveDocument;
@@ -2722,7 +2756,7 @@ namespace AsistenteDisenoINVIAS
                         if (profileTN != null && rasante != null)
                         {
                             List<PviDefinition> pviList = new List<PviDefinition>();
-                            pviList.Add(new PviDefinition { Station = alignment.StartingStation, Elevation = profileTN.ElevationAt(alignment.StartingStation), CurveLength = 0.0 });
+                            pviList.Add(new PviDefinition { Station = alignment.StartingStation, Elevation = ObtenerElevacionConDiagnostico(profileTN, alignment.StartingStation, "PVI inicial del eje"), CurveLength = 0.0 });
 
                             List<double> sampledStations = new List<double>();
                             double currentSt = alignment.StartingStation + lMinTangente;
@@ -2739,8 +2773,19 @@ namespace AsistenteDisenoINVIAS
                                 PviDefinition anterior = pviList[pviList.Count - 1];
                                 double stPrev = anterior.Station; double zPrev = anterior.Elevation;
 
-                                double stCurr = sampledStations[i]; double zCurr = profileTN.ElevationAt(stCurr);
-                                double stNext = (i == sampledStations.Count - 1) ? alignment.EndingStation : sampledStations[i + 1]; double zNext = profileTN.ElevationAt(stNext);
+                                double stCurr = sampledStations[i]; double zCurr = ObtenerElevacionConDiagnostico(profileTN, stCurr, $"PVI muestreado #{i + 1}");
+                                double stNext = (i == sampledStations.Count - 1) ? alignment.EndingStation : sampledStations[i + 1]; double zNext = ObtenerElevacionConDiagnostico(profileTN, stNext, $"PVI siguiente al muestreado #{i + 1}");
+
+                                // Dos estaciones iguales (p. ej. por redondeo de punto flotante al
+                                // muestrear cada lMinTangente) producirían una división entre cero al
+                                // calcular la pendiente g1/g2 — eso sí generaría exactamente el NaN/
+                                // Infinito que luego Civil3D rechaza con "Value does not fall within
+                                // the expected range" sin decir por qué. Se detecta aquí, con la
+                                // estación exacta, en vez de dejar que se propague sin explicación.
+                                if (Math.Abs(stCurr - stPrev) < 1e-6)
+                                    throw new System.Exception($"Dos PVI consecutivos quedaron en la misma estación ({FormatearAbscisa(stCurr)}) al muestrear cada {lMinTangente:F2} m (longitud mínima de tangente vertical); no se puede calcular la pendiente entre ellos.");
+                                if (Math.Abs(stNext - stCurr) < 1e-6)
+                                    throw new System.Exception($"Dos PVI consecutivos quedaron en la misma estación ({FormatearAbscisa(stCurr)}) al muestrear cada {lMinTangente:F2} m (longitud mínima de tangente vertical); no se puede calcular la pendiente entre ellos.");
 
                                 double g1 = ((zCurr - zPrev) / (stCurr - stPrev)) * 100.0;
 
@@ -2764,7 +2809,7 @@ namespace AsistenteDisenoINVIAS
                             }
                             {
                                 PviDefinition ultimo = pviList[pviList.Count - 1];
-                                double zFinal = profileTN.ElevationAt(alignment.EndingStation);
+                                double zFinal = ObtenerElevacionConDiagnostico(profileTN, alignment.EndingStation, "PVI final del eje");
                                 pviList.Add(new PviDefinition { Station = alignment.EndingStation, Elevation = zFinal, CurveLength = 0.0 });
                             }
 
@@ -2817,7 +2862,7 @@ namespace AsistenteDisenoINVIAS
 
                                     if (!colocada)
                                     {
-                                        rasante.PVIs.AddPVI(pviDef.Station, pviDef.Elevation);
+                                        AgregarPviConDiagnostico(rasante, pviDef.Station, pviDef.Elevation, "quiebre recto, sin espacio para curva");
                                         pvtAnterior = pviDef.Station;
                                         curvasFallidas++;
                                         avisosCurvas.Add($"• PIV {FormatearAbscisa(pviDef.Station)}: sin espacio suficiente entre tangentes verticales; quedó como quiebre recto.");
@@ -2825,7 +2870,7 @@ namespace AsistenteDisenoINVIAS
                                 }
                                 else
                                 {
-                                    rasante.PVIs.AddPVI(pviDef.Station, pviDef.Elevation);
+                                    AgregarPviConDiagnostico(rasante, pviDef.Station, pviDef.Elevation, "PVI sin curva (deflexión menor a 0.5% o extremo del eje)");
                                     pvtAnterior = pviDef.Station;
                                 }
                             }
